@@ -348,6 +348,8 @@ async function scoreItems(items) {
   if (!items.length) return;
   try {
     const r = await api("/api/score", { items: items.map(({ source, id, thumb }) => ({ source, id, thumb })) });
+    // Model still loading/learning at startup: ask again for the whole stack once it's done.
+    if (["starting", "learning"].includes(r.model?.state)) return void setTimeout(rescore, 3000);
     for (const i of items) {
       const p = r.scores[i.source + ":" + i.id];
       if (p == null) continue;
@@ -453,6 +455,7 @@ function rescore() {
   api("/api/score", { fresh: true, items: items.map(({ source, id, thumb }) => ({ source, id, thumb })) })
     .then((r) => {
       if (gen !== rescore.gen) return;
+      if (["starting", "learning"].includes(r.model?.state)) return void setTimeout(rescore, 3000);
       for (const i of items) {
         const p = r.scores[i.source + ":" + i.id];
         if (p == null) continue;
