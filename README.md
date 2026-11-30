@@ -21,6 +21,25 @@ ln -s "$PWD/wallswipe.py" ~/.local/bin/wallswipe
 cp wallswipe.desktop ~/.local/share/applications/
 ```
 
+## Taste model (optional)
+
+A local image model that learns from your swipes: every card gets a `🤖 yes 78%` /
+`🤖 no 64%` guess, and "For you" ranks its candidates by it. It looks at each thumbnail
+with CLIP (ViT-L/14, frozen) and trains a small classifier on your verdicts, retrained
+after every swipe in milliseconds. Needs its own venv, since wallswipe itself stays
+stdlib-only:
+
+```sh
+uv venv --python 3.13 ~/.local/share/wallswipe/venv
+VIRTUAL_ENV=~/.local/share/wallswipe/venv uv pip install torch open_clip_torch pillow numpy
+```
+
+(or point `WALLSWIPE_PYTHON` at any Python that has those). The first start downloads the
+CLIP weights (~900 MB); it uses CUDA if available (~1 GB VRAM), CPU otherwise. It needs
+at least 20 swipes with 5 of each verdict, and backfills older swipes from their
+Wallhaven thumbnails. The Taste panel shows how accurate it is on swipes it wasn't trained
+on. Without the venv everything works as before, minus the guesses.
+
 ## Sources
 
 | Source    | Key needed | Env var               | Notes |
@@ -57,10 +76,14 @@ minimum resolution, sources, Wallhaven categories. They persist between runs.
   more than left, from Wallhaven's tags for every swipe (fetched in the background,
   ~40/min; older swipes are backfilled on start). Click a tag to search it.
 - For you (sort menu): searches built from your taste instead of a query. Each page searches a
-  few liked tags (random order, so it never runs dry), excludes your most-skipped tags, and
-  puts your favourite shapes first; the green badge says which tag found it. Anything typed
-  in the search box is added to every search. Needs a few likes with tags first.
+  few liked tags (random order, so it never runs dry) and excludes your most-skipped tags;
+  the green badge says which tag found it. Anything typed in the search box is added to
+  every search. With the taste model it also pulls untagged random pages, ranks everything
+  and only shows what it guesses you'd like (at least the top 8 per page), plus two
+  `🎲 wildcard`s it guessed no on, so it keeps learning outside its comfort zone. Without
+  the model it puts your favourite shapes first instead. Needs a few likes first.
 - Search history: dropdown under the search box (↑/↓, Enter, ✕ to forget one); picking an
   entry restores its filters too. Last 100 searches, in `history.json`.
-- State: `~/.local/state/wallswipe/` (`config.json`, `seen.json`, `history.json`). Delete `seen.json`
+- State: `~/.local/state/wallswipe/` (`config.json`, `seen.json`, `history.json`,
+  `embeddings.npz` with the model's view of every swiped wallpaper). Delete `seen.json`
   to see skipped wallpapers again.

@@ -45,6 +45,10 @@ IMAGE_HOSTS = ("wallhaven.cc", "unsplash.com", "pexels.com")
 RATIOS = {"16x9": 16 / 9, "16x10": 16 / 10, "21x9": 21 / 9, "32x9": 32 / 9, "9x16": 9 / 16}
 RATIO_TOLERANCE = 0.05
 
+# Optional taste model (taste_model.py): needs its own venv with torch + open_clip_torch.
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "wallswipe"
+MODEL_PYTHON = Path(os.environ.get("WALLSWIPE_PYTHON") or DATA_DIR / "venv/bin/python")
+
 lock = threading.Lock()
 
 
@@ -284,17 +288,26 @@ META_TAGS = {"watermarked", "wide screen", "ultrawide", "4k", "8k", "5k", "high 
              "illustration", "digital", "ai art", "upscaled", "cgi", "render", "3d"}
 
 
+FOR_YOU_GENERIC = 2  # untagged random searches per page, once the model can rank them
+FOR_YOU_KEEP = 8  # always pass on at least this many of a page, even if few score >= 0.5
+FOR_YOU_WILDCARDS = 2  # random picks from the rejected rest, so the model sees new things
+
+
 def for_you_search(f):
-    """Wallhaven searches built from the taste breakdown instead of a typed query.
+    """Wallhaven searches built from your taste instead of a typed query.
 
     Each page searches a few liked tags (weighted toward the strongest, random sorting with
-    a fresh seed, so results never run dry), excludes the most-skipped tags, and puts the
-    shapes you like most first. Wallhaven's like:<id> search would fit better but sits
+    a fresh seed, so results never run dry) and excludes the most-skipped tags. Once the
+    taste model is trained it also searches untagged random pages, then ranks everything
+    and only passes on what it guesses you'd like (at least the top few) plus a couple of
+    wildcards; without the model the
+    shapes you like most go first. Wallhaven's like:<id> search would fit better but sits
     behind a Cloudflare challenge for API clients.
     """
     t = taste()
+    trained = taste_model.trained()
     liked = [r for r in t["liked"] if r["yes"] >= 2 and r["name"].lower() not in META_TAGS]
-    if len(liked) < 3:
+    if len(liked) < 3 and not trained:
         return {"items": [], "exhausted": True,
                 "errors": {"for you": "not enough likes with tags yet; swipe some searches first"}}
 
@@ -303,21 +316,24 @@ def for_you_search(f):
 
     skips = [r["name"] for r in t["disliked"] if r["no"] >= 4][:FOR_YOU_EXCLUDE]
     exclude = " ".join("-" + term(tag) for tag in skips)
-    weights = [(r["rate"] - t["base"]) * r["yes"] for r in liked]
     picks = []
-    while len(picks) < min(FOR_YOU_TAGS, len(liked)):
-        r = random.choices(liked, weights)[0]
-        if r not in picks:
-            picks.append(r)
+    if len(liked) >= 3:
+        weights = [(r["rate"] - t["base"]) * r["yes"] for r in liked]
+        while len(picks) < min(FOR_YOU_TAGS, len(liked)):
+            r = random.choices(liked, weights)[0]
+            if r not in picks:
+                picks.append(r)
+    picks += [None] * (FOR_YOU_GENERIC if trained else 0)
 
     wh = SOURCES["wallhaven"]
     errors = {}
 
     def run(r):
+        tag = r["name"] if r else None
         g = f | {"sort": "random", "seed": "%06x" % random.getrandbits(24),
-                 "q": " ".join(x for x in (f["q"], term(r["name"]), exclude) if x)}
+                 "q": " ".join(x for x in (f["q"], tag and term(tag), exclude) if x)}
         try:
-            return [i | {"why": r["name"]} for i in wh.search(g, 1)]
+            return [i | ({"why": tag} if tag else {}) for i in wh.search(g, 1)]
         except Exception as e:
             errors["wallhaven"] = str(e)
             return []
@@ -325,7 +341,6 @@ def for_you_search(f):
     with ThreadPoolExecutor(len(picks)) as pool:
         found = [i for lst in pool.map(run, picks) for i in lst]
 
-    shape = {r["name"]: r["rate"] for r in t["shapes"]}
     minw, minh = (map(int, f["minres"].split("x")) if f["minres"] else (0, 0))
     out, ids = [], set()
     with lock:
@@ -335,9 +350,22 @@ def for_you_search(f):
                     or not ratio_ok(i["width"], i["height"], f["ratio"]):
                 continue
             ids.add(key)
-            i["score"] = shape.get(aspect_bucket(i["width"], i["height"]), t["base"]) \
-                * random.uniform(0.6, 1.4)
             out.append(i)
+
+    scores = taste_model.scores(out) if trained else {}
+    if scores:
+        ranked = sorted((i | {"ai": scores[item_key(i)]} for i in out if item_key(i) in scores),
+                        key=lambda i: -i["ai"])
+        n = max(FOR_YOU_KEEP, sum(i["ai"] >= 0.5 for i in ranked))
+        top, rest = ranked[:n], ranked[n:]
+        for w in random.sample(rest, min(FOR_YOU_WILDCARDS, len(rest))):
+            top.insert(random.randint(0, len(top)), w | {"wildcard": True})
+        return {"items": top, "errors": errors, "exhausted": False}
+
+    shape = {r["name"]: r["rate"] for r in t["shapes"]}
+    for i in out:
+        i["score"] = shape.get(aspect_bucket(i["width"], i["height"]), t["base"]) \
+            * random.uniform(0.6, 1.4)
     out.sort(key=lambda i: -i["score"])
     return {"items": out, "errors": errors, "exhausted": False}
 
@@ -488,6 +516,126 @@ def taste():
     }
 
 
+# --- taste model -------------------------------------------------------------------------
+
+def item_key(item):
+    return f"{item['source']}:{item['id']}"
+
+
+def thumb_url(key, entry=None):
+    """The small image the model looks at; derivable for Wallhaven, stored for the rest."""
+    source, wid = key.split(":", 1)
+    if source == "wallhaven":
+        return f"https://th.wallhaven.cc/orig/{wid[:2]}/{wid}.jpg"
+    return (entry or {}).get("meta", {}).get("thumb")
+
+
+class TasteModel:
+    """Drives taste_model.py: CLIP embeddings of thumbnails plus a classifier on the swipes.
+
+    Lives in a child process (own venv with torch), so wallswipe still runs without it.
+    Retrains in the background after every swipe; until it has enough of both verdicts
+    it scores nothing.
+    """
+
+    def __init__(self):
+        self.proc = None
+        self.io = threading.Lock()  # one request/response at a time on the pipe
+        self.status = {"state": "off", "msg": f"not installed ({MODEL_PYTHON} missing)"}
+        self.dirty = threading.Event()
+
+    def start(self):
+        if not MODEL_PYTHON.exists():
+            return
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def trained(self):
+        return self.status.get("trained", False)
+
+    def call(self, req):
+        with self.io:
+            if not self.proc or self.proc.poll() is not None:
+                return None
+            try:
+                self.proc.stdin.write(json.dumps(req) + "\n")
+                self.proc.stdin.flush()
+                out = json.loads(self.proc.stdout.readline())
+            except (OSError, ValueError) as e:
+                self.status = {"state": "error", "msg": f"model process died: {e}"}
+                return None
+        if "error" in out:
+            print(f"taste model: {out['error']}", flush=True)
+            return None
+        return out
+
+    def ensure(self, pairs):
+        """Embed (key, thumb url) pairs the model hasn't seen; returns the keys it has."""
+        pairs = [(k, u) for k, u in pairs if u]
+        res = self.call({"op": "missing", "keys": [k for k, _ in pairs]})
+        if res is None:
+            return set()
+        missing = set(res["missing"])
+
+        def get(pair):
+            try:
+                return {"key": pair[0], "path": str(fetch_cached(pair[1])[0])}
+            except Exception:
+                return None
+
+        with ThreadPoolExecutor(8) as pool:
+            items = [i for i in pool.map(get, [p for p in pairs if p[0] in missing]) if i]
+        if items:
+            self.call({"op": "embed", "items": items})
+        return {k for k, _ in pairs}
+
+    def scores(self, items):
+        if not self.trained():
+            return {}
+        self.ensure([(item_key(i), i.get("thumb") or thumb_url(item_key(i))) for i in items])
+        res = self.call({"op": "score", "keys": [item_key(i) for i in items]})
+        return res["scores"] if res else {}
+
+    def retrain(self):
+        with lock:
+            labels = {k: int(v["verdict"] == "yes") for k, v in seen.items()}
+            pairs = [(k, thumb_url(k, v)) for k, v in seen.items()]
+        self.ensure(pairs)
+        res = self.call({"op": "train", "labels": labels})
+        if res is None:
+            return
+        self.call({"op": "save", "keys": list(labels)})
+        if res["trained"]:
+            self.status = {"state": "ready", "trained": True, "n": res["n"], "yes": res["yes"],
+                           "acc": res["acc"], "auc": res["auc"], "device": self.device}
+        else:
+            self.status = {"state": "ready", "trained": False, "n": res["n"], "yes": res["yes"],
+                           "msg": "needs at least 20 swipes with 5 of each verdict"}
+
+    def run(self):
+        self.status = {"state": "starting", "msg": "loading the CLIP model"}
+        try:
+            self.proc = subprocess.Popen([str(MODEL_PYTHON), str(HERE / "taste_model.py")],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         text=True, bufsize=1)
+            hello = json.loads(self.proc.stdout.readline())
+        except (OSError, ValueError) as e:
+            self.status = {"state": "error", "msg": f"model failed to start: {e}"}
+            return
+        self.device = hello["device"]
+        print(f"taste model ready on {self.device} ({hello['known']} embeddings cached)", flush=True)
+        self.status = {"state": "learning", "msg": "learning from your swipes so far"}
+        while True:
+            self.retrain()
+            self.dirty.wait()
+            self.dirty.clear()
+            if self.proc.poll() is not None:
+                self.status = {"state": "error", "msg": "model process exited"}
+                return
+
+
+taste_model = TasteModel()
+
+
 def trim_bars(path):
     """Cut black letterbox/pillarbox bars that some uploads bake into the file.
 
@@ -573,7 +721,7 @@ class Handler(BaseHTTPRequestHandler):
                             for s in SOURCES.values()],
             })
         if url.path == "/api/taste":
-            return self.send(200, taste())
+            return self.send(200, taste() | {"model": taste_model.status})
         if url.path == "/api/search":
             q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
             f = {
@@ -598,7 +746,7 @@ class Handler(BaseHTTPRequestHandler):
             entry = {"verdict": verdict, "at": int(time.time()), "meta": {
                 "width": item["width"], "height": item["height"], "page": item.get("page"),
                 "title": item.get("title"), "author": item.get("author"),
-                "colors": item.get("colors", []),
+                "colors": item.get("colors", []), "thumb": item.get("thumb"),
             }}
             if verdict == "yes":
                 try:
@@ -609,6 +757,7 @@ class Handler(BaseHTTPRequestHandler):
                 seen[key] = entry
                 save_json(SEEN_FILE, seen)
             meta_queue.put(key)
+            taste_model.dirty.set()
             return self.send(200, entry)
         if url.path == "/api/undo":
             key = f"{data['source']}:{data['id']}"
@@ -617,7 +766,12 @@ class Handler(BaseHTTPRequestHandler):
                 save_json(SEEN_FILE, seen)
             if entry and entry.get("file"):
                 Path(entry["file"]).unlink(missing_ok=True)
+            taste_model.dirty.set()
             return self.send(200, {"undone": bool(entry)})
+        if url.path == "/api/score":
+            # Badge guesses for a page of search results; empty until the model is trained.
+            return self.send(200, {"scores": taste_model.scores(data["items"]),
+                                   "model": taste_model.status})
         if url.path == "/api/config":
             if data.get("folder"):
                 config["folder"] = data["folder"]
@@ -667,6 +821,7 @@ def main():
     print(f"wallswipe on {url}  (saving to {config['folder']})", flush=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=meta_worker, daemon=True).start()
+    taste_model.start()
     with lock:
         for key in seen:  # backfill swipes made before metadata was kept
             if not has_details(key):
