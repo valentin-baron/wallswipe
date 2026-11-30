@@ -438,8 +438,30 @@ function decide(verdict) {
 
   if (verdict === "yes") toast("Downloading…");
   api("/api/swipe", { item: { ...item, _img: undefined }, verdict })
-    .then((r) => verdict === "yes" && toast("Saved " + r.file.split("/").pop()))
+    .then((r) => {
+      if (verdict === "yes") toast("Saved " + r.file.split("/").pop());
+      rescore();
+    })
     .catch((e) => { toast(e.message, true); state.stats[verdict]--; renderStats(); });
+}
+
+// After a swipe the model retrains; refresh the guesses on everything still waiting.
+// Only the newest call's answer matters, older ones are dropped.
+function rescore() {
+  const gen = (rescore.gen = (rescore.gen || 0) + 1);
+  const items = [...state.items, ...state.queue];
+  api("/api/score", { fresh: true, items: items.map(({ source, id, thumb }) => ({ source, id, thumb })) })
+    .then((r) => {
+      if (gen !== rescore.gen) return;
+      for (const i of items) {
+        const p = r.scores[i.source + ":" + i.id];
+        if (p == null) continue;
+        i.ai = p;
+        const card = cardCache.get(i.source + ":" + i.id);
+        if (card) setAi(card, i);
+      }
+    })
+    .catch(() => {});
 }
 
 async function undo() {
@@ -448,6 +470,7 @@ async function undo() {
   try {
     await api("/api/undo", { source: item.source, id: item.id });
     state.items.unshift(item);
+    rescore();
     const cfg = await api("/api/config"); state.stats = cfg.stats; renderStats();
     render();
     toast("Undone");

@@ -543,11 +543,23 @@ class TasteModel:
         self.io = threading.Lock()  # one request/response at a time on the pipe
         self.status = {"state": "off", "msg": f"not installed ({MODEL_PYTHON} missing)"}
         self.dirty = threading.Event()
+        # Swipes asked for vs. swipes trained on, so a rescore can wait for fresh training.
+        self.cond = threading.Condition()
+        self.wanted = self.done = 0
 
     def start(self):
         if not MODEL_PYTHON.exists():
             return
         threading.Thread(target=self.run, daemon=True).start()
+
+    def swiped(self):
+        with self.cond:
+            self.wanted += 1
+        self.dirty.set()
+
+    def wait_fresh(self, timeout=15):
+        with self.cond:
+            self.cond.wait_for(lambda: self.done >= self.wanted, timeout)
 
     def trained(self):
         return self.status.get("trained", False)
@@ -625,7 +637,12 @@ class TasteModel:
         print(f"taste model ready on {self.device} ({hello['known']} embeddings cached)", flush=True)
         self.status = {"state": "learning", "msg": "learning from your swipes so far"}
         while True:
+            with self.cond:
+                target = self.wanted
             self.retrain()
+            with self.cond:
+                self.done = target
+                self.cond.notify_all()
             self.dirty.wait()
             self.dirty.clear()
             if self.proc.poll() is not None:
@@ -757,7 +774,7 @@ class Handler(BaseHTTPRequestHandler):
                 seen[key] = entry
                 save_json(SEEN_FILE, seen)
             meta_queue.put(key)
-            taste_model.dirty.set()
+            taste_model.swiped()
             return self.send(200, entry)
         if url.path == "/api/undo":
             key = f"{data['source']}:{data['id']}"
@@ -766,10 +783,13 @@ class Handler(BaseHTTPRequestHandler):
                 save_json(SEEN_FILE, seen)
             if entry and entry.get("file"):
                 Path(entry["file"]).unlink(missing_ok=True)
-            taste_model.dirty.set()
+            taste_model.swiped()
             return self.send(200, {"undone": bool(entry)})
         if url.path == "/api/score":
             # Badge guesses for a page of search results; empty until the model is trained.
+            # "fresh" waits for the retrain after the latest swipe (re-scoring the stack).
+            if data.get("fresh"):
+                taste_model.wait_fresh()
             return self.send(200, {"scores": taste_model.scores(data["items"]),
                                    "model": taste_model.status})
         if url.path == "/api/config":
