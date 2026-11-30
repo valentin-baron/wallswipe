@@ -683,6 +683,38 @@ def trim_bars(path):
         print(f"trim failed for {path.name}: {e}", flush=True)
 
 
+# --- mirror -----------------------------------------------------------------------------
+# Optional copy of the download folder on any rclone remote ("mirror" in config.json, e.g.
+# "proton:Wallpapers"). One way only: likes are uploaded, undos deleted there. Getting other
+# devices' likes back down is left to whoever reads the folder (a plain `rclone copy`).
+
+mirror_queue = queue.Queue()
+
+
+def mirror_worker():
+    """Run uploads/deletes one at a time, in swipe order, so an undo can't overtake its upload."""
+    while True:
+        op, path = mirror_queue.get()
+        dest = config.get("mirror")
+        if not dest or not shutil.which("rclone"):
+            continue
+        if op == "push":
+            cmd = ["rclone", "copyto", str(path), f"{dest}/{path.name}"]
+        elif op == "delete":
+            cmd = ["rclone", "deletefile", f"{dest}/{path.name}"]
+        else:  # "catch-up": upload whatever is missing there, e.g. likes made offline
+            cmd = ["rclone", "copy", str(path), dest]
+        try:
+            r = subprocess.run(cmd + ["--log-level", "ERROR"], capture_output=True, text=True,
+                               timeout=1800)
+            # The Proton backend logs a 401 on its first call while it refreshes the token.
+            errs = [l for l in r.stderr.splitlines() if "Invalid access token" not in l]
+            if r.returncode or errs:
+                print(f"mirror {op} {path.name}: {' | '.join(errs) or r.returncode}", flush=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"mirror {op} {path.name}: {e}", flush=True)
+
+
 def download(item):
     """Save the full-resolution file; reuses the cached copy the card was shown from."""
     folder = Path(os.path.expanduser(config["folder"]))
@@ -693,6 +725,7 @@ def download(item):
     shutil.copyfile(cached, tmp)
     tmp.replace(dest)
     trim_bars(dest)
+    mirror_queue.put(("push", dest))
     src = SOURCES.get(item["source"])
     if hasattr(src, "on_download"):
         threading.Thread(target=src.on_download, args=(item,), daemon=True).start()
@@ -783,6 +816,7 @@ class Handler(BaseHTTPRequestHandler):
                 save_json(SEEN_FILE, seen)
             if entry and entry.get("file"):
                 Path(entry["file"]).unlink(missing_ok=True)
+                mirror_queue.put(("delete", Path(entry["file"])))
             taste_model.swiped()
             return self.send(200, {"undone": bool(entry)})
         if url.path == "/api/score":
@@ -842,6 +876,9 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=meta_worker, daemon=True).start()
     taste_model.start()
+    threading.Thread(target=mirror_worker, daemon=True).start()
+    if config.get("mirror"):
+        mirror_queue.put(("catch-up", Path(os.path.expanduser(config["folder"]))))
     with lock:
         for key in seen:  # backfill swipes made before metadata was kept
             if not has_details(key):

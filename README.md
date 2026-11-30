@@ -69,6 +69,10 @@ minimum resolution, sources, Wallhaven categories. They persist between runs.
 
 - Downloads: `~/Pictures/Wallpapers` by default — click the folder button to change it.
   Named `<source>-<id>.<ext>`.
+- Mirror (optional): set `"mirror": "remote:folder"` in `config.json` to copy every download
+  to an [rclone](https://rclone.org) remote (any backend: Proton Drive, Google Drive, S3, …);
+  undo deletes it there too, and anything missing is uploaded on start. One way only:
+  to get other devices' downloads, `rclone copy remote:folder ~/Pictures/Wallpapers`.
 - Image cache: `~/.cache/wallswipe/` (capped at 1 GB, oldest first). Cards only appear
   once their full-resolution image is downloaded and decoded; the next 10 are kept ready
   in the background, and a right-swipe copies the cached file instead of downloading again.
